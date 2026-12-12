@@ -13,7 +13,8 @@ Invest (V1.0) is a Streamlit research prototype. Its main screen is a **dynamic 
 3. Calculates momentum, trend, relative strength, RSI, MACD, ATR, volatility, drawdown, volume confirmation, CMF and rupee turnover for every usable price history.
 4. Applies a horizon-specific pre-screen. The leading 180 candidates receive slower company-profile checks; the leading 55 receive company-headline checks; every enriched candidate with a valid forecast is considered for the final ranking.
 5. Ranks candidates using 100-point horizon-specific weights across trend, momentum, relative strength, volume, risk, liquidity, quality, growth, valuation, events, governance-data status and model forecast.
-6. Displays the Top 25 with one plain-language estimated price range, expected price change, chance of gain, readable factor scores, formatted financial indicators and source-linked headlines.
+6. Uses the official Nifty 500 constituent file's Industry classification (and broader Sector/Macro Economic Sector fields when supplied) for the displayed sector. Yahoo Finance sector/industry fields are fallbacks, so a missing Yahoo profile no longer overwrites the NSE classification with “Unclassified”.
+7. Displays the Top 25 with one plain-language estimated price range, expected price change, chance of gain, readable factor scores, formatted financial indicators and source-linked headlines.
 7. Stores each scan as an immutable record. A new scan never overwrites an earlier horizon/date snapshot.
 
 ## Horizon weights
@@ -50,7 +51,7 @@ The weights are initial research choices, not empirically optimised weights. The
 ## Project files
 
 - `app.py` — Streamlit interface, dynamic Top 25 page, single-stock analysis, live monitor and history.
-- `scanner.py` — Nifty 500 constituent refresh, 500-stock price screen, horizon scoring, profile/event enrichment and Top 25 output.
+- `scanner.py` — Nifty 500 constituent refresh, official NSE sector/industry retention, 500-stock price screen, horizon scoring, profile/event enrichment and Top 25 output.
 - `market_data.py` — technical indicators, individual ticker forecast, headline helpers and financial display.
 - `storage.py` — immutable single-stock and Nifty 500 scan snapshots; Supabase or local SQLite.
 - `supabase_schema.sql` — persistent storage tables including `ranking_scans`.

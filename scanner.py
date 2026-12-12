@@ -42,16 +42,33 @@ HORIZON_WEIGHTS = {
 
 
 def _clean_constituents(raw: pd.DataFrame) -> pd.DataFrame:
+    """Keep the official NSE industry fields instead of relying on Yahoo profiles.
+
+    NSE constituent files commonly expose Industry and sometimes provide the
+    broader Sector / Macro Economic Sector columns as well. Preserve all
+    available classification levels for reliable fallbacks during enrichment.
+    """
     cols = {str(c).strip().lower(): c for c in raw.columns}
     sym_col = next((cols[k] for k in cols if k in {"symbol", "ticker"}), None)
     name_col = next((cols[k] for k in cols if k in {"company name", "company", "name"}), None)
-    industry_col = next((cols[k] for k in cols if k in {"industry", "sector", "macro economic sector"}), None)
+    macro_col = cols.get("macro economic sector")
+    sector_col = cols.get("sector")
+    industry_col = cols.get("industry")
+    basic_industry_col = cols.get("basic industry")
     if sym_col is None:
         raise ValueError("Constituent CSV has no Symbol column.")
+
     out = pd.DataFrame()
     out["symbol"] = raw[sym_col].astype(str).str.strip().str.upper()
     out["company"] = raw[name_col].astype(str).str.strip() if name_col else out["symbol"]
-    out["industry"] = raw[industry_col].astype(str).str.strip() if industry_col else ""
+    # Prefer the broadest official NSE label for the sector, while retaining
+    # the more granular industry/basic-industry classification separately.
+    broad_col = macro_col or sector_col
+    detailed_col = industry_col or basic_industry_col
+    out["nse_sector"] = raw[broad_col].fillna("").astype(str).str.strip() if broad_col else ""
+    out["nse_industry"] = raw[detailed_col].fillna("").astype(str).str.strip() if detailed_col else ""
+    out["nse_basic_industry"] = raw[basic_industry_col].fillna("").astype(str).str.strip() if basic_industry_col else ""
+    out["industry"] = out["nse_industry"]
     if "series" in cols:
         out["series"] = raw[cols["series"]].astype(str).str.upper().str.strip()
         out = out[(out["series"].isin(["EQ", "BE", "SM"])) | out["series"].eq("")]
@@ -271,11 +288,148 @@ def _news_for_company(company: str, ticker: str) -> list[dict]:
         return []
 
 
-def _normalise_info(info: dict, fallback_name: str) -> dict:
+_SECTOR_ALIASES = {
+    "basic materials": "Materials",
+    "materials": "Materials",
+    "technology": "Information Technology",
+    "information technology": "Information Technology",
+    "financial services": "Financial Services",
+    "financials": "Financial Services",
+    "consumer cyclical": "Consumer Discretionary",
+    "consumer discretionary": "Consumer Discretionary",
+    "consumer defensive": "Consumer Staples",
+    "consumer staples": "Consumer Staples",
+    "communication services": "Telecom & Media",
+    "healthcare": "Healthcare",
+    "health care": "Healthcare",
+    "industrials": "Industrials",
+    "real estate": "Real Estate",
+    "realty": "Realty",
+    "energy": "Energy",
+    "utilities": "Utilities",
+    "automobiles & auto components": "Automobile & Auto Components",
+    "automobile and auto components": "Automobile & Auto Components",
+    "automobile & auto components": "Automobile & Auto Components",
+    "oil gas & consumable fuels": "Oil, Gas & Consumable Fuels",
+    "oil, gas & consumable fuels": "Oil, Gas & Consumable Fuels",
+    "fast moving consumer goods": "Fast Moving Consumer Goods",
+    "capital goods": "Capital Goods",
+    "construction materials": "Construction Materials",
+    "construction": "Construction",
+    "metals & mining": "Metals & Mining",
+    "power": "Power",
+    "services": "Services",
+    "chemicals": "Chemicals",
+    "consumer durables": "Consumer Durables",
+    "consumer services": "Consumer Services",
+    "media entertainment & publication": "Media, Entertainment & Publication",
+    "telecommunication": "Telecommunication",
+    "telecommunications": "Telecommunication",
+    "diversified": "Diversified",
+    "textiles": "Textiles",
+    "fertilizers & pesticides": "Fertilizers & Pesticides",
+    "paper, forest & jute products": "Paper, Forest & Jute Products",
+}
+
+
+def _present_label(value) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "null", "unclassified", "n/a", "not available"}:
+        return ""
+    return text
+
+
+def _infer_broad_sector(*labels: str) -> str:
+    """Map Yahoo/NSE industry descriptions into readable broad sectors."""
+    import re
+
+    text = " | ".join(_present_label(value) for value in labels).lower()
+    if not text:
+        return ""
+
+    # Specific patterns are deliberately checked before broad words such as
+    # "finance", "construction" or "consumer" to avoid misclassification.
+    rules = [
+        (r"\b(bank|banking|public sector bank|private sector bank|small finance bank)\b", "Banking"),
+        (r"\b(insurance|life insurance|general insurance)\b", "Insurance"),
+        (r"\b(nbfc|non banking|housing finance|microfinance|asset management|capital market|stock broking|financial service|financial institution|lending|investment service)\b", "Financial Services"),
+        (r"\b(automobile|automotive|auto component|auto ancillary|passenger car|commercial vehicle|two wheeler|three wheeler|tyre|tires)\b", "Automobiles & Auto Components"),
+        (r"\b(pharma|pharmaceutical|drug|biotech|hospital|healthcare|health care|diagnostic|medical equipment|medical service)\b", "Healthcare"),
+        (r"\b(software|it services|information technology|computer service|data processing|it consulting|systems integration|cloud service)\b", "Information Technology"),
+        (r"\b(telecom|telecommunication|wireless|mobile network|media|entertainment|broadcast|publishing|advertising)\b", "Telecom & Media"),
+        (r"\b(oil|gas|petroleum|refining|coal|fuel|power generation|electric utility|renewable|solar|wind energy)\b", "Energy"),
+        (r"\b(utility|utilities|electricity distribution|water supply)\b", "Utilities"),
+        (r"\b(real estate|realty|property development|reit)\b", "Real Estate"),
+        (r"\b(logistics|transport|shipping|port operation|airline|aviation|railway|warehousing|courier)\b", "Logistics & Transportation"),
+        (r"\b(defence|defense|aerospace|shipbuilding|engineering|capital goods|industrial products|heavy machinery|electrical equipment|construction and engineering|infrastructure)\b", "Industrials & Infrastructure"),
+        (r"\b(steel|iron|aluminium|aluminum|copper|metal|mining|cement|building material|glass|paper|packaging|chemicals|fertili[sz]er|agro chemical|paint|petrochemical)\b", "Materials & Chemicals"),
+        (r"\b(fmcg|food product|beverage|dairy|personal care|household product|consumer staple|tobacco|packaged food)\b", "Consumer Staples"),
+        (r"\b(retail|consumer service|hotel|hospitality|tourism|restaurant|textile|apparel|footwear|consumer durable|home appliance|electronics)\b", "Consumer Discretionary"),
+        (r"\b(agriculture|agro|farm|seed|crop|sugar|plantation)\b", "Agriculture & Allied"),
+    ]
+    for pattern, sector in rules:
+        if re.search(pattern, text):
+            return sector
+
+    # If the profile's broad sector is already a recognised label, preserve it.
+    for label in labels:
+        cleaned = _present_label(label)
+        if cleaned and cleaned.lower() in _SECTOR_ALIASES:
+            return _SECTOR_ALIASES[cleaned.lower()]
+    return ""
+
+
+def resolve_sector(info: dict | None, nse_sector: str = "", nse_industry: str = "", fallback_name: str = "") -> tuple[str, str]:
+    """Resolve the displayed sector using NSE classification first, Yahoo second.
+
+    The official Nifty 500 constituent CSV has an Industry category (for
+    example Financial Services, Capital Goods, Healthcare, Power and Realty).
+    That India-specific classification is preferred over Yahoo's broader
+    international sector taxonomy when it is available.
+    """
+    info = info or {}
+    yahoo_sector = _present_label(info.get("sector"))
+    yahoo_industry = _present_label(info.get("industry"))
+    official_sector = _present_label(nse_sector)
+    official_industry = _present_label(nse_industry)
+
+    sector_source = official_sector or official_industry or yahoo_sector or yahoo_industry
+    sector = _SECTOR_ALIASES.get(sector_source.lower(), sector_source) if sector_source else ""
+    if not sector:
+        sector = _infer_broad_sector(yahoo_sector, yahoo_industry)
+    if not sector:
+        sector = "Sector data unavailable"
+
+    industry = yahoo_industry or official_industry
+    return sector, industry
+
+
+
+def lookup_nse_classification(symbol: str) -> tuple[str, str]:
+    """Return the official Nifty 500 sector/industry labels for a symbol."""
+    clean_symbol = str(symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+    if not clean_symbol:
+        return "", ""
+    try:
+        universe, _, _ = fetch_nifty500_universe()
+        match = universe.loc[universe["symbol"].astype(str).str.upper() == clean_symbol]
+        if not match.empty:
+            row = match.iloc[0]
+            return _present_label(row.get("nse_sector", "")), _present_label(row.get("nse_industry", row.get("industry", "")))
+    except Exception:
+        pass
+    return "", ""
+
+
+def _normalise_info(info: dict, fallback_name: str, nse_sector: str = "", nse_industry: str = "") -> dict:
+    sector, industry = resolve_sector(info, nse_sector, nse_industry, fallback_name)
     return {
         "company": str(info.get("longName") or info.get("shortName") or fallback_name),
-        "sector": str(info.get("sector") or "Unclassified"),
-        "industry": str(info.get("industry") or ""),
+        "sector": sector,
+        "industry": industry,
+        "sector_source": "NSE constituent classification" if (_present_label(nse_sector) or _present_label(nse_industry)) else "Yahoo Finance" if _present_label(info.get("sector")) else "Yahoo industry / fallback",
         "market_cap": _safe_float(info.get("marketCap")),
         "trailing_pe": _safe_float(info.get("trailingPE")),
         "forward_pe": _safe_float(info.get("forwardPE")),
@@ -311,7 +465,7 @@ def _build_profile_scores(frame: pd.DataFrame) -> pd.DataFrame:
     Sector-relative ranks are used where at least five peers are available.
     """
     out = frame.copy()
-    sector = out["sector"].fillna("Unclassified").astype(str)
+    sector = out["sector"].fillna("Sector data unavailable").astype(str)
     finance_mask = sector.str.contains("financial|bank|insurance", case=False, regex=True, na=False)
 
     def component_rank(column: str, higher: bool = True, sector_relative: bool = True) -> pd.Series:
@@ -409,15 +563,32 @@ def _profile_and_events(candidates: pd.DataFrame, progress: Callable[[float, str
             ticker = futures[future]
             try:
                 _, info = future.result()
-                profiles[ticker] = _normalise_info(info or {}, ticker.replace(".NS", ""))
+                source_row = candidates.loc[candidates["yahoo_ticker"] == ticker].iloc[0]
+                profiles[ticker] = _normalise_info(
+                    info or {}, ticker.replace(".NS", ""),
+                    str(source_row.get("nse_sector", "") or ""),
+                    str(source_row.get("nse_industry", source_row.get("industry", "")) or ""),
+                )
             except Exception:
-                profiles[ticker] = _normalise_info({}, ticker.replace(".NS", ""))
+                source_rows = candidates.loc[candidates["yahoo_ticker"] == ticker]
+                source_row = source_rows.iloc[0] if not source_rows.empty else pd.Series(dtype=object)
+                profiles[ticker] = _normalise_info(
+                    {}, ticker.replace(".NS", ""),
+                    str(source_row.get("nse_sector", "") or ""),
+                    str(source_row.get("nse_industry", source_row.get("industry", "")) or ""),
+                )
             done += 1
             if progress and done % 10 == 0:
                 progress(0.55 + 0.18*done/max(len(symbols), 1), f"Reading company profiles: {done}/{len(symbols)}")
     rows = []
     for _, row in candidates.iterrows():
-        profile = profiles.get(row["yahoo_ticker"], _normalise_info({}, row["company"]))
+        profile = profiles.get(
+            row["yahoo_ticker"],
+            _normalise_info(
+                {}, row["company"], str(row.get("nse_sector", "") or ""),
+                str(row.get("nse_industry", row.get("industry", "")) or ""),
+            ),
+        )
         rows.append({**row.to_dict(), **profile})
     out = pd.DataFrame(rows)
     out = _build_profile_scores(out)
@@ -663,7 +834,7 @@ def scan_nifty500(horizon: str, progress: Callable[[float, str], None] | None = 
         }
         output_rows.append({
             "rank": rank, "symbol": row["symbol"], "ticker": row["yahoo_ticker"],
-            "company": row["company"], "sector": row.get("sector") or row.get("industry") or "Unclassified",
+            "company": row["company"], "sector": row.get("sector") or row.get("industry") or "Sector data unavailable",
             "industry": row.get("industry", ""), "score": round(float(row["overall_score"]), 1),
             "price": round(float(row["price"]), 2), "price_date": row["date"],
             "expected_return_pct": round(_safe_float(fc.get("expected_return_pct"), 0.0), 2),

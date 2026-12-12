@@ -20,7 +20,10 @@ from storage import (
     get_outcome, init_storage, list_predictions, save_outcome,
     save_prediction, save_ranking_scan, list_ranking_scans,
 )
-from scanner import scan_nifty500, fetch_nifty500_universe, download_price_chunk
+from scanner import (
+    scan_nifty500, fetch_nifty500_universe, download_price_chunk,
+    lookup_nse_classification, resolve_sector,
+)
 
 
 st.set_page_config(page_title="Invest (V1.0)", page_icon="📈", layout="wide")
@@ -218,7 +221,8 @@ def build_snapshot(symbol_input: str, exchange: str, horizon: str, entry_price: 
     yf_ticker, raw = fetch_history(symbol_input, exchange, "5y")
     info = fetch_company_info(yf_ticker)
     company = fetch_company_name(yf_ticker, info)
-    sector = str(info.get("sector") or "")
+    nse_sector, nse_industry = lookup_nse_classification(symbol_input)
+    sector, industry = resolve_sector(info, nse_sector, nse_industry, company)
     ind = calculate_indicators(raw)
     horizon_days = HORIZONS[horizon]
     news = fetch_news(company, yf_ticker, sector, max_items=15)
@@ -245,7 +249,7 @@ def build_snapshot(symbol_input: str, exchange: str, horizon: str, entry_price: 
         "company": company,
         "exchange": exchange,
         "sector": sector,
-        "industry": str(info.get("industry") or ""),
+        "industry": industry,
         "horizon": horizon,
         "horizon_days": horizon_days,
         "price_data_date": reference_date,
